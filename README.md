@@ -9,7 +9,7 @@ lost.
 Deployed and tested in Cisco CML on a single-router, three-subnet network (R1 = gateway + DHCP + DNS), including a
 degraded link with 100 ms latency, 20 ms jitter and 5-10 % packet loss.
 
-**Video walkthrough:** <!-- TODO: link to sprint_5_video_walkthrough.mp4 or a streamable URL -->
+**Video walkthrough:** [`sprint_5_video_walkthrough.mp4`](sprint_5_video_walkthrough.mp4) (7:20, 1080p)
 
 ## Requirements
 
@@ -82,6 +82,7 @@ error handling, and real `client.py` subprocesses.
 | `sprint_5_degraded_network.pcap` | Sprint 5 capture of gameplay under link impairment |
 | `sprint_5_report.md` | Sprint 5 report: impairment analysis, reconnection evidence, architecture and retrospective |
 | `docs/sprint_4_runbook.md`, `docs/sprint_5_runbook.md` | Step-by-step CML procedures |
+| `docs/sprint_5_checklist.md` | Short checklist for the Sprint 5 capture, evidence run and video |
 | `docs/sprint_4_screenshots/`, `docs/sprint_5_screenshots/` | Report images |
 | `docs/sample_gameplay_log.txt` | Example console log of two clients playing |
 | `ai_prompts.md` | AI prompting and constraint strategy |

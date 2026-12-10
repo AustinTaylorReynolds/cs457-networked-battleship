@@ -10,11 +10,32 @@
 |-------------|------|
 | Combined report (this file) | `sprint_5_report.md` |
 | Wireshark degraded-link capture | [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.pcap) |
-| Video walkthrough | <!-- TODO: sprint_5_video_walkthrough.mp4 or a streamable link --> |
+| Video walkthrough (7:20, 1920x1080, H.264/AAC) | [`sprint_5_video_walkthrough.mp4`](sprint_5_video_walkthrough.mp4) |
 | Final code | [`server.py`](server.py), [`client.py`](client.py), tests in [`tests/test_battleship.py`](tests/test_battleship.py) |
 | Earlier-sprint documents | [`sprint_0_sow.md`](sprint_0_sow.md), [`sprint_1_protocol.md`](sprint_1_protocol.md), [`sprint_1_fsm.md`](sprint_1_fsm.md), [`sprint_2_concurrency.md`](sprint_2_concurrency.md), [`sprint_4_topology.yaml`](sprint_4_topology.yaml) |
 
-Procedure followed: [`docs/sprint_5_runbook.md`](docs/sprint_5_runbook.md).
+Procedure followed: [`docs/sprint_5_runbook.md`](docs/sprint_5_runbook.md) and [`docs/sprint_5_checklist.md`](docs/sprint_5_checklist.md).
+
+**Executive Summary:**
+This sprint tests the Battleship application under an impaired network and adds stateful reconnection. In Cisco
+Modeling Labs (CML), the R1 ↔ Game Server link was conditioned with 100 ms latency, 20 ms jitter and 7 % packet loss.
+A full game was captured on that link and analysed in Wireshark for TCP retransmissions, duplicate ACKs and
+round-trip delay. The server was changed so that a client which drops mid-game (Ctrl+C, crash, closed terminal or
+dead link) is marked `TEMPORARILY_DISCONNECTED`, its game state is held for 60 s, and the player can rejoin with the
+same name and receive a `STATE_RESUME` snapshot with no loss of board, score or turn.
+
+**Topology:**
+
+![CML topology](docs/sprint_4_screenshots/topology.png)
+
+| Subnet | Network | R1 interface | Host | Addressing |
+|--------|---------|--------------|------|------------|
+| A | `192.168.10.0/24` | Gi0/1 `192.168.10.1` | ar-Client1 (Player 1) | DHCP `CLIENT1_POOL` |
+| B | `192.168.11.0/24` | Gi0/2 `192.168.11.1` | ar-Client2 (Player 2) | DHCP `CLIENT2_POOL` |
+| C | `192.168.20.0/24` | Gi0/3 `192.168.20.1` | ar-Server | Static `192.168.20.100`, **impaired link** |
+
+R1 is the default gateway for all three subnets, the DHCP server for A and B, and the DNS server for
+`server.reynolds.edu`. Topology and configuration are unchanged from Sprint 4 ([`sprint_4_topology.yaml`](sprint_4_topology.yaml)).
 
 ---
 
@@ -22,85 +43,165 @@ Procedure followed: [`docs/sprint_5_runbook.md`](docs/sprint_5_runbook.md).
 
 ## A.1 CML link condition parameters
 
-The impairment is applied to the link **ar-R1 Gi0/3 ↔ ar-Server eth0** (Subnet C). Every game segment between
-either client and the server crosses this link, so both players' TCP connections are degraded.
+1. **Which link was impaired, and with what parameters?**
+   The link **ar-R1 GigabitEthernet0/3 ↔ ar-Server eth0** (Subnet C) was conditioned in the CML link panel
+   (Link Condition → Enable → Apply). Every game segment between either client and the server crosses this link,
+   so both players' TCP connections are degraded by one setting.
 
-| Parameter | Required | Configured |
-|-----------|----------|------------|
-| Latency | 100-250 ms RTT | <!-- TODO e.g. 100 ms --> |
-| Jitter | 20 ms | <!-- TODO 20 ms --> |
-| Packet loss | 5-10 % | <!-- TODO e.g. 7 % --> |
+   | Parameter | Required | Configured |
+   |-----------|----------|------------|
+   | Latency | 100-250 ms RTT | 100 ms |
+   | Jitter | 20 ms | 20 ms |
+   | Packet loss | 5-10 % | 7 % |
+   | Bandwidth | n/a | 0 (unlimited) |
 
-![CML link conditioning on Gi0/3](docs/sprint_5_screenshots/cml_link_condition.png)
+   ![CML link conditioning on Gi0/3](docs/sprint_5_screenshots/cml_link_condition.png)
 
-**Verification from ar-Client1** (baseline from the Sprint 4 report: 3.7-8.7 ms RTT, 0 % loss):
+2. **How was the impairment verified?**
+   `ping -4 -c 20 192.168.20.100` from ar-Client1. In Sprint 4 the same ping measured 3.7-8.7 ms RTT with 0 % loss.
+   Under impairment the RTT rose to 166-232 ms (average 205 ms, inside the required 100-250 ms) with 10 % loss
+   (2 of 20 echoes). The configured 100 ms is applied in each direction, so a round trip crosses it twice, and
+   the 20 ms jitter gives the visible spread. Loss also compounds per direction: a 7 % chance on the request plus a
+   7 % chance on the reply is about 13.5 % per round trip, so losing 2 of 20 pings is in line with the setting.
 
-```text
-<!-- TODO: paste `ping -4 -c 20 192.168.20.100` summary under impairment -->
-```
+   ```text
+   ar-Client1:~/cs457-networked-battleship$ ping -4 -c 20 192.168.20.100
+   PING 192.168.20.100 (192.168.20.100): 56 data bytes
+   64 bytes from 192.168.20.100: seq=0 ttl=42 time=223.524 ms
+   64 bytes from 192.168.20.100: seq=1 ttl=42 time=212.994 ms
+   64 bytes from 192.168.20.100: seq=2 ttl=42 time=198.618 ms
+   64 bytes from 192.168.20.100: seq=3 ttl=42 time=232.454 ms
+   64 bytes from 192.168.20.100: seq=5 ttl=42 time=166.120 ms
+   64 bytes from 192.168.20.100: seq=6 ttl=42 time=215.263 ms
+   64 bytes from 192.168.20.100: seq=7 ttl=42 time=230.972 ms
+   64 bytes from 192.168.20.100: seq=8 ttl=42 time=190.333 ms
+   64 bytes from 192.168.20.100: seq=9 ttl=42 time=204.240 ms
+   64 bytes from 192.168.20.100: seq=10 ttl=42 time=203.504 ms
+   64 bytes from 192.168.20.100: seq=11 ttl=42 time=222.308 ms
+   64 bytes from 192.168.20.100: seq=12 ttl=42 time=172.305 ms
+   64 bytes from 192.168.20.100: seq=13 ttl=42 time=210.175 ms
+   64 bytes from 192.168.20.100: seq=14 ttl=42 time=197.102 ms
+   64 bytes from 192.168.20.100: seq=16 ttl=42 time=181.966 ms
+   64 bytes from 192.168.20.100: seq=17 ttl=42 time=199.129 ms
+   64 bytes from 192.168.20.100: seq=18 ttl=42 time=210.357 ms
+   64 bytes from 192.168.20.100: seq=19 ttl=42 time=221.212 ms
+
+   --- 192.168.20.100 ping statistics ---
+   20 packets transmitted, 18 packets received, 10% packet loss
+   round-trip min/avg/max = 166.120/205.143/232.454 ms
+   ```
+   (seq 4 and seq 15 are missing: those echoes or their replies were dropped.)
 
 ## A.2 Wireshark link degradation analysis (`sprint_5_degraded_network.pcap`)
 
 **Capture point:** CML packet capture on ar-R1 Gi0/3 ↔ ar-Server eth0 (the impaired link)
-**Traffic:** a full game between ar-Client1 and ar-Client2 (`client.py --autoplay --delay 0.2`), TCP port 8080
+**Traffic:** a full game between ar-Client1 and ar-Client2 (`client.py --autoplay --delay 0.2`), TCP port 8080,
+including two Ctrl+C disconnects and rejoins by Client 1 (client ports 60622 → 59174 → 49196)
 **Base filter:** `tcp.port == 8080`
 
-| Metric | Wireshark filter | Count / value |
-|--------|------------------|---------------|
-| Game frames (both connections) | `tcp.port == 8080` | <!-- TODO --> |
-| Retransmissions | `tcp.analysis.retransmission` | <!-- TODO --> |
-| Duplicate ACKs | `tcp.analysis.duplicate_ack` | <!-- TODO --> |
-| Out-of-order segments | `tcp.analysis.out_of_order` | <!-- TODO --> |
-| ACK RTT (min / median / max) | `tcp.analysis.ack_rtt` | <!-- TODO --> |
+| Metric | Wireshark filter (with `tcp.port == 8080 &&`) | Count / value |
+|--------|-----------------------------------------------|---------------|
+| Frames in capture | none (no filter) | 1129 |
+| Game frames (both connections) | none | 1091 (96.6 % of the capture) |
+| Retransmissions (incl. spurious) | `tcp.analysis.retransmission` | 40 |
+| of which spurious | `tcp.analysis.spurious_retransmission` | 15 |
+| Fast retransmissions | `tcp.analysis.fast_retransmission` | 0 |
+| Previous segment not captured | `tcp.analysis.lost_segment` | 9 |
+| Duplicate ACKs | `tcp.analysis.duplicate_ack` | 28 |
+| Out-of-order segments | `tcp.analysis.out_of_order` | 7 |
+| Segments with an ACK RTT | `tcp.analysis.ack_rtt` | 615 |
+| ACK RTT at the capture point, 403 plain ACKs | `tcp.analysis.ack_rtt && tcp.len==0` | min 0.081 s, median 0.106 s, max 0.852 s |
+| Handshake iRTT (end-to-end) | `tcp.analysis.initial_rtt` | 0.188-0.200 s (ping: 0.205 s average) |
+| TCP resets | `tcp.flags.reset == 1` | 2 (both from Ctrl+C, see question 6) |
 
-### A.2.1 TCP retransmissions
+3. **Locate a TCP retransmission. Which segment was re-sent, and why?**
+   In Frame 203, the server (192.168.20.100:8080) re-sends to Client 2 (192.168.11.2:60296) the 280-byte segment
+   first transmitted in Frame 199 (`Seq=9872`, `[TCP Retransmission]`). The bytes pane shows it carries a
+   `STATE_UPDATE` (`"shooter": "Player_2", "row": 7, "col": 1, "last_move_result": "MISS"`). The
+   *[SEQ/ACK analysis]* pane reports **"The RTO for this segment was: 431.430 ms"** and **"RTO based on delta from
+   frame: 199"**.
 
-![Retransmissions](docs/sprint_5_screenshots/wireshark_retransmissions.png)
+   ![Retransmissions](docs/sprint_5_screenshots/wireshark_retransmissions.png)
 
-<!-- TODO: name one example frame, e.g. "Frame 412 retransmits the STATE_UPDATE first sent in frame 405, after an RTO of ~xxx ms". -->
+   Client 2's next ACK (Frame 206, `Ack=10152 SLE=9872 SRE=10152`) is a D-SACK: it reports that the bytes of Frame
+   203 had already arrived. The original segment got through; Client 2's ACK for it was the packet lost on the
+   impaired link. The server cannot tell a lost segment from a lost ACK, so when no ACK arrived within the RTO
+   (431 ms, roughly twice the ~200 ms end-to-end RTT), the kernel re-sent the same bytes with the same sequence number.
 
-When link conditioning drops a game segment (a `MOVE` from a client or a `STATE_UPDATE` from the server), its ACK
-never comes back. The sender's retransmission timer (RTO) expires, and the kernel sends the same bytes again with the
-same sequence number. Wireshark flags that copy as `[TCP Retransmission]`. Most game messages here are a single small
-segment with nothing queued behind it, so there is no stream of later segments to trigger three duplicate ACKs. The
-recovery is therefore usually an **RTO retransmission**, not a fast retransmit. With RTT around 100-250 ms, Linux's
-RTO is at least 200 ms, which is why a lost shot shows up in play as a pause of a fraction of a second, not an error.
-Wireshark also labels some copies **spurious retransmissions**. In those cases the data arrived but its *ACK* was
-lost, so the sender re-sent bytes the receiver already had.
+   Most game messages are a single small segment with nothing queued behind it, so there are no later segments to
+   trigger three duplicate ACKs. The recovery is therefore an **RTO retransmission**, not a fast retransmit (the capture has 0 fast
+   retransmissions),
+   which is why a lost shot shows up in play as a pause of a few hundred milliseconds, not an error. Wireshark marks
+   some of the 40 retransmissions **spurious** (e.g. Frames 55, 136, 265). There it saw the ACK for the original
+   pass the capture point before the copy was sent.
 
-### A.2.2 Duplicate ACKs and out-of-order segments
+4. **Locate a duplicate ACK (or out-of-order segment). What caused it?**
+   The trace shows both causes of duplicate ACKs.
 
-![Duplicate ACKs](docs/sprint_5_screenshots/wireshark_dup_acks.png)
+   *Retransmitted data that already arrived.* Frame 139 is `[TCP Dup ACK 135#1]` from Client 2. It repeats the
+   acknowledgement number `Ack=6513` from Frame 135, and the details pane shows **"This is an ACK to the segment in
+   frame: 136"**. Frame 136 is a spurious retransmission of bytes 6233-6513, which Client 2 already had. Client 2
+   discards the copy and repeats its last ACK, adding a D-SACK block (`SLE=6233 SRE=6513`) to report the
+   duplicate.
 
-<!-- TODO: name one example, e.g. "Frames 230/231: the server's GAME_OVER arrives before the lost STATE_UPDATE..." -->
+   ![Duplicate ACKs](docs/sprint_5_screenshots/wireshark_dup_acks.png)
 
-A duplicate ACK is an ACK carrying the same acknowledgement number as the previous one. It appears in two
-situations in this trace:
+   *Gap in the stream.* Frames 335-340 come just after Client 1's second rejoin. The server sends `STATE_RESUME` to
+   both players. It is the one message large enough to need two segments (1448 bytes + ~160 bytes). The first
+   1448-byte segment to each client is lost:
+   * Frames 335 and 336 (the second halves) arrive first and are flagged **"TCP Previous segment not captured"**.
+   * Frames 339 and 340 are the clients' duplicate ACKs (`Dup ACK 327#1`, `Dup ACK 332#1`). They keep acknowledging
+     the last in-order byte, and their SACK blocks (`SLE=17974 SRE=18136`, `SLE=1449 SRE=1608`) tell the server
+     exactly which later bytes already arrived.
+   * The server re-sends the missing first halves: Frame 337 `[TCP Retransmission]` and Frame 338
+     `[TCP Out-Of-Order]`.
 
-1. **Gap in the stream.** The server sometimes sends two frames back to back, for example `STATE_UPDATE` then
-   `GAME_OVER`, `PLACEMENT_OK` then `BATTLE_START`, or `JOINED` then `GAME_START`. If the first segment is dropped,
-   the second arrives with a sequence number beyond what the client expects. Wireshark marks it **out-of-order** or
-   *previous segment not captured*, and the client answers with a duplicate ACK that re-requests the missing bytes.
-2. **Retransmitted data that already arrived.** After a spurious retransmission (A.2.1) the receiver discards the
-   copy and repeats its last ACK, which Wireshark shows as `[TCP Dup ACK n#1]`.
+   ![Gap, out-of-order and dup ACKs during STATE_RESUME](docs/sprint_5_screenshots/wireshark_reconnect_gap.png)
 
-TCP buffers out-of-order data and only delivers bytes to `recv()` in order. So `recv_exact` never sees a gap, and
-the 4-byte length prefix framing stays aligned with no application-level resequencing.
+   TCP buffers out-of-order data and delivers bytes to `recv()` only in order. So `recv_exact` never sees a gap, and
+   the 4-byte length prefix framing stays aligned. Both players received a complete `STATE_RESUME` despite losing
+   half of it on the wire.
 
-### A.2.3 Timeouts and RTT delays
+5. **What do the timestamps show about delay and timeouts?**
+   The TCP handshakes show an initial RTT (iRTT) of 188-200 ms, which matches the 205 ms average ping in A.1. In
+   Sprint 4 the same path measured 4-8 ms. With the `tcp.analysis.ack_rtt` column added, plain ACKs cluster at
+   0.09-0.12 s. For example, Frame 120 (the server's SYN-ACK) acknowledges Frame 119 after 101.165 ms, and Frame 139
+   acknowledges after 112.437 ms. These per-segment values are about half the end-to-end figure because Wireshark
+   measures from the capture point, on the impaired link itself, so they include only part of the added delay. The
+   longest waits sit next to losses, where the 431 ms RTO in question 3 is added on top of the RTT.
 
-![ACK RTT and delta times](docs/sprint_5_screenshots/wireshark_rtt.png)
+   ![ACK RTT and delta times](docs/sprint_5_screenshots/wireshark_rtt.png)
 
-<!-- TODO: quote two or three concrete values, e.g. "MOVE frame 300 → ACK frame 302: 0.231 s". -->
+   A `MOVE` → `STATE_UPDATE` exchange therefore costs at least one ~200 ms round trip, plus an RTO whenever a
+   segment or its ACK is lost. Larger RTT values on `[PSH, ACK]` rows (0.3-0.5 s) are not network delay. Those
+   ACKs ride on the next game message, so they include the player's turn time (`--delay 0.2`). Only two
+   connections were reset in the whole capture, both by the deliberate Ctrl+C. No connection timed out, and TCP
+   recovered every loss: the game ran to `GAME OVER` with both boards consistent.
 
-With *View → Time Display Format → Seconds Since Previous Displayed Packet* and the `tcp.analysis.ack_rtt` column,
-every request/acknowledgement pair is separated by the configured latency plus jitter (≥ 100 ms) instead of the
-4-8 ms measured in Sprint 4. A `MOVE` → `STATE_UPDATE` exchange costs one full RTT before the opponent's screen
-updates. When a segment is lost, an additional RTO (≥ 200 ms) is added, and those frames have the largest delta times
-in the trace. No connection ever reached a hard timeout: TCP's retransmissions recovered every loss, so the game
-completed with both boards consistent.
+6. **Where are the Ctrl+C disconnects in the capture?**
+   `tcp.flags.reset == 1` shows two resets, one for each Ctrl+C on Client 1.
 
-### A.2.4 What the application sees
+   *Second disconnect: a normal abrupt drop.* Frame 321 is `[RST, ACK]` from 192.168.10.2:59174, sent when Ctrl+C
+   closed the socket with `SO_LINGER 0`. The server logged `ConnectionResetError` and held the seat. About 3.8 s
+   later, Frames 330-332 are the new handshake from port 49196. Frame 333 is the `CONNECT` with the same name, and
+   Frames 335-338 are the `STATE_RESUME` described in question 4.
+
+   *First disconnect: the RST was lost.* There is no RST from the first connection (port 60622) when Ctrl+C was
+   pressed. That segment was dropped by the impaired link, so the server still believed the old connection was
+   alive (a half-open TCP connection). Using the unfiltered view:
+   * Frames 119-122: Client 1 opens a new connection from port 59174 and sends `CONNECT` with the same name.
+   * Frame 124: the server matches the name to the seat, sees its old socket still open, and closes it
+     (`[FIN, ACK]` to port 60622). This is the half-open replacement path in `_apply_resume_locked`.
+   * Frames 125-126: `STATE_RESUME` to both players (1037 and 1034 bytes).
+   * Frame 129: Client 1's kernel no longer has a socket for port 60622, so it answers the FIN with a bare `[RST]`
+     (`Win=0`, no ACK flag).
+
+   ![Half-open replacement and resume](docs/sprint_5_screenshots/wireshark_half_open_resume.png)
+
+   Reconnection worked even though the disconnect signal itself was lost. This is the case TCP keepalive and the
+   "replace a stale socket on same-name CONNECT" rule were designed for.
+
+### What the application sees
 
 | Network event | Effect on the game | Why |
 |---------------|--------------------|-----|
@@ -109,9 +210,8 @@ completed with both boards consistent.
 | Out-of-order arrival | Nothing visible | Kernel reorders before `recv()` |
 | Link down long enough to fail keepalive, or client crash / Ctrl+C | Seat held, opponent notified, resume on rejoin | Section A.3 |
 
-Server sends are bounded by a 5 s socket timeout and run inside the state lock. Even under 10 % loss, game frames
-(< 2 KB) fit in the socket send buffer, so `sendall` returns immediately and a lossy link never blocks the other
-player.
+Server sends are bounded by a 5 s socket timeout and run inside the state lock. Game frames (< 2 KB) fit in the
+socket send buffer, so `sendall` returns immediately and a lossy link never blocks the other player.
 
 ## A.3 Stateful disconnect & reconnect recovery
 
@@ -131,28 +231,113 @@ Protocol details: [`sprint_1_protocol.md`](sprint_1_protocol.md) §2.13, §2.14 
 
 ### A.3.1 CML run under impairment
 
-<!-- TODO: paste the three consoles from runbook step 5. Keep at least the lines listed under each block. -->
+7. **What happens on the server when a client drops abruptly mid-game?**
+   This run was recorded for the video, with the impairment active. Sam (Player_2) fired first and hit Austin's
+   destroyer at (1,1). On Austin's turn, Client 1 was stopped with Ctrl+C. The server caught
+   `ConnectionResetError: [Errno 104] Connection reset by peer` in that client's handler thread and did not crash.
+   It marked Austin `TEMPORARILY_DISCONNECTED` and logged the preserved state (turn = Player_1, hits 0/1, 5 ships
+   each). Austin re-ran the client and was matched to the held seat after **5.3 s** on a new socket (port 43202 →
+   50482). The server sent `STATE_RESUME` to both players with identical state. Play continued, and Austin's later
+   `quit` produced an immediate `FORFEIT`, which exercises the deliberate-leave path as well.
 
-**ar-Server**: abrupt disconnect, state preserved, grace countdown, reconnect, resume:
-```text
-<!-- TODO: lines with "caught ConnectionResetError", "-> TEMPORARILY_DISCONNECTED", "State preserved in memory",
-"Holding Player_1's seat: .. s left", "RECONNECT: 'Austin' matched held seat", "Sending STATE_RESUME" -->
-```
+   ```text
+   07:13:49 [INFO] Battle starts: Player_2 fires first (state=PLAYER_TURN)
+   07:14:15 [INFO] Player_2 fires (0,0): MISS
+   07:14:20 [INFO] Player_1 fires (0,0): MISS
+   07:14:31 [INFO] Player_2 fires (1,1): HIT
+   07:14:47 [WARNING] Player_1 'Austin'@192.168.10.2:43202 caught ConnectionResetError: [Errno 104] Connection reset by peer
+   07:14:47 [INFO] Player_1 'Austin'@192.168.10.2:43202 disconnected in state PLAYER_TURN (ConnectionResetError: [Errno 104] Connection reset by peer)
+   07:14:47 [WARNING] Player_1 'Austin'@192.168.10.2:43202 -> TEMPORARILY_DISCONNECTED (ConnectionResetError: [Errno 104] Connection reset by peer)
+   07:14:47 [INFO] State preserved in memory for 60s: phase=PLAYER_TURN turn=Player_1 fleets_placed=['Player_1', 'Player_2'] hits={'Player_1': 0, 'Player_2': 1} ships_remaining={'Player_1': 5, 'Player_2': 5} wins={'Player_1': 0, 'Player_2': 0}
+   07:14:52 [INFO] Connection from 192.168.10.2:50482
+   07:14:52 [INFO] RECONNECT: 'Austin' matched held seat Player_1 after 5.3 s; new socket 192.168.10.2:50482 attached
+   07:14:52 [INFO] Sending STATE_RESUME to both players: phase=PLAYER_TURN turn=Player_1 hits={'Player_1': 0, 'Player_2': 1} ships_remaining={'Player_1': 5, 'Player_2': 5}
+   07:15:34 [INFO] Player_1 fires (1,1): MISS
+   07:15:39 [INFO] Player_2 fires (1,0): SUNK (DESTROYER)
+   07:15:46 [INFO] Player_1 'Austin'@192.168.10.2:50482 sent DISCONNECT
+   07:15:46 [INFO] Player_1 'Austin'@192.168.10.2:50482 disconnected in state PLAYER_TURN (DISCONNECT message)
+   07:15:46 [INFO] GAME_OVER: Player_2 wins (FORFEIT)
+   07:15:46 [INFO] Round reset (state=WAITING_FOR_PLAYERS); session wins: {'Sam': 1}
+   ```
 
-**ar-Client1**: Ctrl+C, then re-run with the same name:
-```text
-<!-- TODO: "[Ctrl+C] Dropping the connection abruptly (TCP RST)", the rejoin command,
-then "Resolved server.reynolds.edu -> 192.168.20.100", "=== STATE_RESUME: rejoined as Player_1 vs Sam ===",
-"Restored: ...", the redrawn boards and score line, "*** YOUR TURN ***" -->
-```
+   The rejoin came back within 5.3 s, before the first 10 s countdown line, so no `Holding … s left` line appears in
+   this run. The countdown is shown in the localhost run in A.3.2.
 
-**ar-Client2**: notified, then resumed:
-```text
-<!-- TODO: "lost their connection: TEMPORARILY_DISCONNECTED", "Game state is held for 60 s",
-"Austin reconnected. Resuming the match." and the matching score line -->
-```
+8. **What does each player see?**
+   Client 1 printed the abrupt-drop message and the exact rejoin command. Re-running that command resolved
+   `server.reynolds.edu` through R1's DNS again. `STATE_RESUME` then restored both of Client 1's boards: the miss
+   and the hit on its own fleet at (0,0) and (1,1), and its own miss on Sam's waters at (0,0). It was still
+   Client 1's turn.
 
-**Result:** <!-- TODO: one sentence, e.g. "Hits 3/2, ships afloat 5/4 and turn = Player_1 were identical before the drop and after STATE_RESUME." -->
+   ```text
+   Sam fired at (1,1): HIT!
+     Hits: you 0 | Sam 1   Ships afloat: you 5 | Sam 5   Session wins: you 0 | Sam 0
+             YOUR FLEET                 Sam's WATERS
+       0 1 2 3 4 5 6 7 8 9        0 1 2 3 4 5 6 7 8 9
+     0 o # # # ~ ~ ~ ~ ~ ~      0 o ~ ~ ~ ~ ~ ~ ~ ~ ~
+     1 # X ~ ~ # ~ # ~ ~ ~      1 ~ ~ ~ ~ ~ ~ ~ ~ ~ ~
+     2 ~ ~ ~ ~ # ~ # ~ ~ ~      2 ~ ~ ~ ~ ~ ~ ~ ~ ~ ~
+     ...
+   *** YOUR TURN ***
+   Fire at (row col, 0-9): ^C
+   [Ctrl+C] Dropping the connection abruptly (TCP RST).
+   Your seat is held by the server for its grace period (60 s by default). Rejoin with:
+       python3 client.py -i server.reynolds.edu -p 8080 -n Austin
+   ar-Client1:~/cs457-networked-battleship$ python3 client.py -i server.reynolds.edu -p 8080 -n Austin
+   Resolved server.reynolds.edu -> 192.168.20.100
+
+   === STATE_RESUME: rejoined as Player_1 vs Sam (phase PLAYER_TURN) ===
+   Restored: 1 shots fired, 2 shots received, turn = Player_1
+     Hits: you 0 | Sam 1   Ships afloat: you 5 | Sam 5   Session wins: you 0 | Sam 0
+             YOUR FLEET                 Sam's WATERS
+       0 1 2 3 4 5 6 7 8 9        0 1 2 3 4 5 6 7 8 9
+     0 o # # # ~ ~ ~ ~ ~ ~      0 o ~ ~ ~ ~ ~ ~ ~ ~ ~
+     1 # X ~ ~ # ~ # ~ ~ ~      1 ~ ~ ~ ~ ~ ~ ~ ~ ~ ~
+     2 ~ ~ ~ ~ # ~ # ~ ~ ~      2 ~ ~ ~ ~ ~ ~ ~ ~ ~ ~
+     ...
+   *** YOUR TURN ***
+   Fire at (row col, 0-9): 1 1
+
+   You fired at (1,1): MISS!
+   ```
+
+   Client 2 (Sam) was told the opponent was temporarily disconnected, then that they had reconnected, with the same
+   score line. Sam won after Austin typed `quit`:
+
+   ```text
+   ... Waiting for Austin (Player_1) to fire ...
+
+   [SERVER] Austin (Player_1) lost their connection: TEMPORARILY_DISCONNECTED.
+   [SERVER] Game state is held for 60 s while they reconnect...
+
+   [SERVER] Austin reconnected. Resuming the match.
+     Hits: you 1 | Austin 0   Ships afloat: you 5 | Austin 5   Session wins: you 0 | Austin 0
+   ...
+   Austin fired at (1,1): MISS!
+   ...
+   You fired at (1,0): SUNK!
+     You sunk their DESTROYER!
+   ...
+   === GAME OVER ===
+   Your opponent disconnected, so the round ends by forfeit.
+   YOU WIN!
+   Final hits : you 2 | Austin 0
+   Session wins: you 1 | Austin 0
+   ```
+
+9. **Was any state lost?**
+   No. Every value Client 1 had before the drop came back in `STATE_RESUME`:
+
+   | | Before Ctrl+C | After `STATE_RESUME` |
+   |---|---|---|
+   | Score line | `Hits: you 0 \| Sam 1   Ships afloat: you 5 \| Sam 5   Session wins: you 0 \| Sam 0` | identical |
+   | Own fleet | miss at (0,0), hit at (1,1) | identical |
+   | Sam's waters | miss at (0,0) | identical |
+   | Turn | Player_1 (`*** YOUR TURN ***`) | Player_1 (`*** YOUR TURN ***`) |
+
+   The next `MOVE` (1,1) was accepted on the new connection. Sam's view matched (`Hits: you 1 | Austin 0`)
+   before and after. Sam's following shot at (1,0) completed the sinking of the destroyer that had been hit before
+   the drop, so the server kept the partial ship damage too.
 
 ### A.3.2 Supporting run: localhost, two autoplay clients
 
@@ -355,7 +540,7 @@ Only the Python standard library is used. Nothing needs to be installed on the C
 
 ## Acceptance checklist
 
-- [ ] Video walkthrough (≤ 10 min, own voice, 1080p H.264/AAC): <!-- TODO link -->
+- [x] Video walkthrough (≤ 10 min, own voice, 1080p H.264/AAC): [`sprint_5_video_walkthrough.mp4`](sprint_5_video_walkthrough.mp4), 7:20
 - [ ] Video: ~5 min network (topology, packet flow, R1 roles, DHCP/DNS, Wireshark) + ~5 min gameplay (concurrency, disconnect/reconnect)
 - [x] Server preserves board, scores and turn order on an abrupt disconnect: §A.3, tests §A.3.3
 - [x] Reconnecting client re-attaches and resumes without state loss: §A.3.2, tests §A.3.3
