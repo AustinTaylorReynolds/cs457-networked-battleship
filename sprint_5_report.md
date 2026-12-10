@@ -541,7 +541,7 @@ Only the Python standard library is used. Nothing needs to be installed on the C
 ## Acceptance checklist
 
 - [x] Video walkthrough (≤ 10 min, own voice, 1080p H.264/AAC): [`sprint_5_video_walkthrough.mp4`](sprint_5_video_walkthrough.mp4), 7:20
-- [ ] Video: ~5 min network (topology, packet flow, R1 roles, DHCP/DNS, Wireshark) + ~5 min gameplay (concurrency, disconnect/reconnect)
+- [x] Video: ~5 min network (topology, packet flow, R1 roles, DHCP/DNS, Wireshark) + ~5 min gameplay (concurrency, disconnect/reconnect)
 - [x] Server preserves board, scores and turn order on an abrupt disconnect: §A.3, tests §A.3.3
 - [x] Reconnecting client re-attaches and resumes without state loss: §A.3.2, tests §A.3.3
 - [ ] `sprint_5_degraded_network.pcap` + annotated screenshots of retransmissions, dup ACKs, RTT delays: §A.2
