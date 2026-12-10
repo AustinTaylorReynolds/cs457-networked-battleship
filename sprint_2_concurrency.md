@@ -1,7 +1,9 @@
 # Concurrency Design: Networked Battleship (CS 457, Sprint 2)
 
 **Student:** Austin Reynolds
-**Related docs:** [`protocol_blueprint.md`](protocol_blueprint.md), [`fsm_specification.md`](fsm_specification.md)
+**Related docs:** [`sprint_1_protocol.md`](sprint_1_protocol.md), [`sprint_1_fsm.md`](sprint_1_fsm.md)
+
+> **Sprint 5 update:** a mid-round socket drop now holds the player's seat for a grace period instead of forfeiting. Section 5.2 shows the original Sprint 2 forfeit design; Section 7 describes the threads, shared state and lock rules added for stateful reconnection.
 
 ---
 
@@ -39,6 +41,8 @@ All shared state lives in one `GameServer` object and is protected by **one** lo
 | `active_turn` | `"Player_1"` or `"Player_2"` | handler on `MOVE`, `BATTLE_START` | `state_lock` |
 | `round_hits` | `dict[role -> int]` | handler on `MOVE` | `state_lock` |
 | `session_wins` | `dict[player_name -> int]` | handler on `GAME_OVER` | `state_lock` |
+| `away` *(Sprint 5)* | `dict[role -> grace deadline]` seats that are `TEMPORARILY_DISCONNECTED` | handler on drop, CONNECT on resume, grace watcher on expiry | `state_lock` |
+| `fleets` *(Sprint 5)* | `dict[role -> list of placed ships]` returned in `STATE_RESUME` | handler on `PLACE_SHIPS` | `state_lock` |
 
 **Not shared (no lock needed):** each handler's local receive buffer, parsed message, and loop variables.
 
@@ -206,7 +210,7 @@ sequenceDiagram
     Note over S: CLEANUP, close sockets,<br>reset round, keep session wins<br>FSM = WAITING_FOR_PLAYERS
 ```
 
-### 5.2 Disconnect and forfeit paths
+### 5.2 Disconnect and forfeit paths (Sprint 2 design; see Section 7 for Sprint 5)
 
 ```mermaid
 sequenceDiagram
@@ -257,3 +261,59 @@ sequenceDiagram
 | Turn enforcement prevents out-of-turn corruption | Sections 3.1, 3.3 |
 | Mermaid `sequenceDiagram` covering all messages | Section 5 |
 | Broadcast keeps both clients synchronized | Sections 3.2, 4.2, 5.3 |
+
+---
+
+## 7. Sprint 5 Addendum: Stateful Reconnection
+
+### 7.1 New thread: grace watcher
+| Thread | Responsibility |
+|---|---|
+| **Grace watcher** (one per held seat, daemon, short-lived) | Sleeps on `_stop.wait()` in 10 s steps, logs the countdown, and when the deadline passes acquires `state_lock` and ends the round with `RECONNECT_TIMEOUT` (or abandons it if both players are away). |
+
+The watcher never touches a socket while waiting. It uses the seat's deadline as a token: every time it wakes it
+re-checks `away[role] == deadline` under the lock. A reconnect (`away.pop`), a second drop (new deadline) or a round
+reset (`away = {}`) all make the check fail, and the stale watcher exits without side effects. No `Timer.cancel()` race
+is possible because the decision is always made under `state_lock`.
+
+### 7.2 Lock rules for the reconnect path
+* **Drop -> hold.** The handler thread that saw `EOFError` / `ConnectionResetError` / `BrokenPipeError` / `ETIMEDOUT`
+  calls `handle_disconnect`, which takes `state_lock`, closes the socket, records `away[role]`, logs the preserved
+  state, broadcasts `PLAYER_DISCONNECTED` (sends to the closed seat are skipped), and starts the watcher. The
+  acquire -> validate -> mutate -> broadcast -> release pattern is unchanged.
+* **Resume.** The returning client's new handler thread processes `CONNECT` under the lock like any other message.
+  Validation finds the seat by name, and the mutation swaps the `Connection` object in `clients[role]` and removes
+  `away[role]`. The broadcast sends a personalised `STATE_RESUME` to both seats, all before the lock is released, so
+  no `STATE_UPDATE` can be interleaved between the snapshot and its delivery.
+* **Old handler threads.** When a half-open socket is replaced, the server closes the old socket, which wakes its
+  thread with EOF. That thread's `handle_disconnect` sees `clients[role] is not conn` and only closes its own socket.
+  A stale thread can never forfeit a seat that a newer socket owns.
+* **Silent links.** Every accepted socket has TCP keepalive (10 s idle, 5 s interval, 6 probes). A peer that vanishes
+  without FIN or RST is detected in about 40 s. `recv_exact` re-raises a timeout that carries an errno (kernel
+  `ETIMEDOUT`) instead of treating it as idle, so the normal drop path runs.
+
+### 7.3 Reconnection sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P1 as Client 1 (Player_1)
+    participant S as Game Server
+    actor P2 as Client 2 (Player_2)
+
+    Note over P1,P2: Active round (PLAYER_TURN, turn = Player_1)
+    P1-xS: Ctrl+C -> TCP RST (or FIN / silence)
+    Note over S: Handler catches ConnectionResetError<br>lock: away[Player_1] = now + 60 s<br>state kept: boards, fleets, shots, hits, turn
+    S-->>P2: PLAYER_DISCONNECTED (TEMPORARILY_DISCONNECTED, grace 60)
+    Note over S: Grace watcher logs countdown every 10 s
+    P1->>S: new TCP connection, CONNECT (player_id: same name)
+    Note over S: lock: name matches seat Player_1<br>clients[Player_1] = new socket, away.pop
+    S-->>P1: STATE_RESUME (own fleet, shots, scores, turn)
+    S-->>P2: STATE_RESUME (own fleet, shots, scores, turn)
+    P1->>S: MOVE (game continues with no state lost)
+    alt No CONNECT within 60 s
+        Note over S: Watcher: lock, away[Player_1] unchanged
+        S-->>P2: GAME_OVER (winner Player_2, RECONNECT_TIMEOUT)
+    end
+```
+

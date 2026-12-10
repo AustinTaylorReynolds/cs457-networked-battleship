@@ -1,7 +1,7 @@
 # CS 457 Project Statement of Work (SOW) & Protocol Specification
 
 **Student Name:** Austin Reynolds
-**Date:** 2026-09-23 (revised for Sprint 2)
+**Date:** 2026-09-23 (revised for Sprint 2 and Sprint 5)
 **Course:** CS 457 - Computer Networks
 **Target Server Domain:** `server.reynolds.edu`
 **Git Repository:** https://github.com/AustinTaylorReynolds/cs457-networked-battleship
@@ -18,14 +18,14 @@
 ### 1.2 Core Game Rules & Win/Draw Conditions
 - **Turn Mechanics:** The server enforces turns, so only the active player may fire. The first player is chosen randomly by the server, and turns alternate after every valid shot. A hit does not grant an extra turn. A player cannot fire at the same cell twice.
 - **Victory Condition:** The first player to have all of their ships sunk loses, and the opposing player wins.
-- **Draw/Tie Condition:** There is no draw in Battleship. If a player disconnects before a victor is declared (during ship placement or battle), the remaining player **wins by forfeit**.
+- **Draw/Tie Condition:** There is no draw in Battleship. If a player quits before a victor is declared (during ship placement or battle), the remaining player **wins by forfeit**. *(Revised in Sprint 5: an abrupt network drop holds the player's seat for a 60 s grace period so they can reconnect with no state lost. Only a quit or an expired grace period forfeits. See [`sprint_1_protocol.md`](sprint_1_protocol.md) Section 3.)*
 - **Scoring:** Two values are tracked. *Round hits* is the number of hits each player has scored in the current round. *Session wins* is the number of rounds each player has won, kept in server memory (keyed by the display name sent in `CONNECT`) until the server process exits.
 
 ---
 
 ## 2. Application-Layer Messaging Protocol Blueprint (Sprint 1 Deliverable, revised in Sprint 2)
 
-The complete schemas, samples, and error codes are in [`docs/protocol_blueprint.md`](docs/protocol_blueprint.md). A summary follows.
+The complete schemas, samples, and error codes are in [`sprint_1_protocol.md`](sprint_1_protocol.md). A summary follows.
 
 ### 2.1 Message Transport & Serialization Format
 - **Transport Protocol:** TCP
@@ -63,7 +63,7 @@ The complete schemas, samples, and error codes are in [`docs/protocol_blueprint.
 
 ### 2.3 Game State Machine (FSM) Design (Sprint 1 Deliverable, revised in Sprint 2)
 - **State Transitions:** `INIT` -> `WAITING_FOR_PLAYERS` -> `PLACING_SHIPS` -> `PLAYER_TURN` -> `EVALUATE_MOVE` -> `GAME_OVER` -> `CLEANUP` -> `WAITING_FOR_PLAYERS`. Invalid or out-of-turn messages keep the FSM in its current state and return an `ERROR`. A disconnect in `PLACING_SHIPS`, `PLAYER_TURN`, or `EVALUATE_MOVE` moves directly to `GAME_OVER` as a forfeit win. A disconnect in `WAITING_FOR_PLAYERS` goes straight to `CLEANUP`.
-- The full diagram is in [`docs/fsm_specification.md`](docs/fsm_specification.md).
+- The full diagram is in [`sprint_1_fsm.md`](sprint_1_fsm.md).
 
 ```mermaid
 stateDiagram-v2
@@ -86,7 +86,7 @@ stateDiagram-v2
 
 ## 3. Game Behavior & Server Concurrency Architecture (Sprint 2 Deliverable)
 
-The full analysis, shared-state table, and sequence diagrams are in [`docs/concurrency_design.md`](docs/concurrency_design.md).
+The full analysis, shared-state table, and sequence diagrams are in [`sprint_2_concurrency.md`](sprint_2_concurrency.md).
 
 ### 3.1 Server Concurrency Strategy
 - **Architecture Choice:** Multi-threading (`threading.Thread`). The main thread runs the `accept()` loop and spawns one daemon handler thread per client. Each handler runs a blocking receive loop built on `recv_exact`, so a slow client only blocks its own thread and the main loop stays free to accept connections (a third connection is rejected with `ERROR: SERVER_FULL`).
@@ -101,7 +101,7 @@ The full analysis, shared-state table, and sequence diagrams are in [`docs/concu
 ## 4. Coding & AI Implementation Plan (Sprint 3)
 
 - **Permitted AI Tools:** Google Gemini and Claude.ai.
-- **AI Prompting & Constraint Strategy:** Constrain the AI with a fixed system prompt (see [`ai_prompts.md`](ai_prompts.md)) that states the exact framing rule (4-byte `!I` length prefix, `recv_exact` accumulation loop), the JSON schemas from `docs/protocol_blueprint.md`, the 10x10 bounds check, the lock protocol from `docs/concurrency_design.md`, and the disconnect handling (EOF, `ConnectionResetError`, `BrokenPipeError`) that leads to a forfeit transition. Generated code is checked against the blueprint and FSM before it is accepted.
+- **AI Prompting & Constraint Strategy:** Constrain the AI with a fixed system prompt (see [`ai_prompts.md`](ai_prompts.md)) that states the exact framing rule (4-byte `!I` length prefix, `recv_exact` accumulation loop), the JSON schemas from `sprint_1_protocol.md`, the 10x10 bounds check, the lock protocol from `sprint_2_concurrency.md`, and the disconnect handling (EOF, `ConnectionResetError`, `BrokenPipeError`) that leads to a forfeit transition. Generated code is checked against the blueprint and FSM before it is accepted.
 - **Implementation Risk Management:** [Fill in your plan, e.g. build and test framing first, then lobby, then placement, then battle, then disconnect handling, with time estimates per stage]
 
 ---

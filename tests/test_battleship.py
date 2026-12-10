@@ -132,8 +132,12 @@ class RawClient:
 class ServerTestCase(unittest.TestCase):
     """Starts a fresh server on an ephemeral port for every test."""
 
+    GRACE = 60.0                      # reconnect grace period for this class
+
     def setUp(self):
-        self.server = server.GameServer("127.0.0.1", 0)
+        self.server = server.GameServer("127.0.0.1", 0,
+                                        grace_period=self.GRACE,
+                                        grace_log_every=0.1)
         self.server.start()
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        daemon=True)
@@ -523,39 +527,50 @@ class BattleTests(ServerTestCase):
 
 
 class ForfeitTests(ServerTestCase):
-    def assert_forfeit(self, winner_client, winner_role):
+    """Rounds end early only on DISCONNECT or an expired grace period."""
+
+    GRACE = 0.5
+
+    def assert_forfeit(self, winner_client, winner_role, reason):
         over = winner_client.expect("GAME_OVER")
         self.assertEqual(over["winner"], winner_role)
-        self.assertEqual(over["reason"], "FORFEIT")
+        self.assertEqual(over["reason"], reason)
         self.assertEqual(over["wins"][winner_role], 1)
         winner_client.expect_eof()
         self.wait_for_lobby()
 
-    def test_clean_close_during_battle(self):
+    def assert_held_then_timeout(self, winner_client, winner_role):
+        note = winner_client.expect("PLAYER_DISCONNECTED")
+        self.assertEqual(note["player"], OTHER[winner_role])
+        self.assertEqual(note["status"], "TEMPORARILY_DISCONNECTED")
+        self.assert_forfeit(winner_client, winner_role, "RECONNECT_TIMEOUT")
+
+    def test_clean_close_during_battle_times_out(self):
         players, active = self.start_battle()
         players["Player_1"].close()
-        self.assert_forfeit(players["Player_2"], "Player_2")
+        self.assert_held_then_timeout(players["Player_2"], "Player_2")
 
-    def test_abrupt_reset_during_battle(self):
+    def test_abrupt_reset_during_battle_times_out(self):
         players, active = self.start_battle()
         players["Player_2"].abort()
-        self.assert_forfeit(players["Player_1"], "Player_1")
+        self.assert_held_then_timeout(players["Player_1"], "Player_1")
 
-    def test_disconnect_message_during_battle(self):
+    def test_disconnect_message_during_battle_forfeits_at_once(self):
         players, active = self.start_battle()
         loser = players[active]
         loser.send({"msg_type": "DISCONNECT", "player_id": active,
                     "reason": "QUIT"})
-        self.assert_forfeit(players[OTHER[active]], OTHER[active])
+        self.assert_forfeit(players[OTHER[active]], OTHER[active], "FORFEIT")
 
-    def test_disconnect_during_placement(self):
+    def test_disconnect_during_placement_times_out(self):
         players = self.join_two()
         players["Player_2"].close()
-        self.assert_forfeit(players["Player_1"], "Player_1")
+        self.assert_held_then_timeout(players["Player_1"], "Player_1")
 
     def test_server_accepts_new_game_after_forfeit(self):
         players, _ = self.start_battle()
         players["Player_1"].close()
+        players["Player_2"].expect("PLAYER_DISCONNECTED")
         players["Player_2"].expect("GAME_OVER")
         self.wait_for_lobby()
         self.join_two("Carol", "Dave")
@@ -566,6 +581,151 @@ class ForfeitTests(ServerTestCase):
         players["Player_2"].abort()
         self.wait_for_lobby()
         self.join_two("Erin", "Frank")
+
+
+class ReconnectTests(ServerTestCase):
+    """Sprint 5: stateful disconnect and reconnect recovery."""
+
+    def rejoin(self, name):
+        client = self.new_client()
+        client.connect_as(name)
+        resume = client.expect("STATE_RESUME")
+        client.role = resume["assigned_role"]
+        return client, resume
+
+    def play_two_shots(self, players, active):
+        """Active player hits (0,0); the other misses (9,9)."""
+        players[active].fire(0, 0)
+        for c in players.values():
+            c.expect("STATE_UPDATE")
+        players[OTHER[active]].fire(9, 9)
+        for c in players.values():
+            c.expect("STATE_UPDATE")
+
+    def test_drop_holds_state_and_notifies_opponent(self):
+        players, active = self.start_battle()
+        self.play_two_shots(players, active)
+        players[active].abort()                  # TCP RST, like a crash
+        note = players[OTHER[active]].expect("PLAYER_DISCONNECTED")
+        self.assertEqual(note["player"], active)
+        self.assertEqual(note["status"], "TEMPORARILY_DISCONNECTED")
+        self.assertEqual(note["grace_seconds"], 60)
+        with self.server.state_lock:
+            self.assertEqual(self.server.fsm_state, server.State.PLAYER_TURN)
+            self.assertIn(active, self.server.away)
+            self.assertEqual(self.server.active_turn, active)
+            self.assertEqual(self.server.round_hits[active], 1)
+            self.assertIn((0, 0), self.server.shots[active])
+
+    def test_reconnect_resumes_board_scores_and_turn(self):
+        players, active = self.start_battle()
+        self.play_two_shots(players, active)
+        other = players[OTHER[active]]
+        name = "Alice" if active == "Player_1" else "Bob"
+        players[active].abort()
+        other.expect("PLAYER_DISCONNECTED")
+
+        back, resume = self.rejoin(name)
+        self.assertEqual(resume["assigned_role"], active)
+        self.assertEqual(resume["reconnected_player"], active)
+        self.assertEqual(resume["phase"], "PLAYER_TURN")
+        self.assertEqual(resume["active_turn"], active)
+        self.assertEqual(resume["my_ships"], LAYOUT)
+        self.assertEqual(resume["my_shots"], [[0, 0, "HIT"]])
+        self.assertEqual(resume["opponent_shots"], [[9, 9, "MISS"]])
+        self.assertEqual(resume["hits"], {active: 1, OTHER[active]: 0})
+        self.assertEqual(resume["ships_remaining"],
+                         {"Player_1": 5, "Player_2": 5})
+        self.assertTrue(resume["opponent_connected"])
+
+        peer = other.expect("STATE_RESUME")
+        self.assertEqual(peer["assigned_role"], OTHER[active])
+        self.assertEqual(peer["reconnected_player"], active)
+        self.assertEqual(peer["my_shots"], [[9, 9, "MISS"]])
+        self.assertEqual(peer["opponent_shots"], [[0, 0, "HIT"]])
+        with self.server.state_lock:
+            self.assertEqual(self.server.away, {})
+
+        # The match continues on the new socket without state loss.
+        back.fire(0, 1)
+        for c in (back, other):
+            update = c.expect("STATE_UPDATE")
+            self.assertEqual(update["last_move_result"], "HIT")
+            self.assertEqual(update["hits"][active], 2)
+            self.assertEqual(update["active_turn"], OTHER[active])
+
+    def test_reconnect_during_placement_keeps_submitted_fleet(self):
+        players = self.join_two()
+        p1, p2 = players["Player_1"], players["Player_2"]
+        p1.place()
+        p1.expect("PLACEMENT_OK")
+        p1.close()                               # clean FIN this time
+        p2.expect("PLAYER_DISCONNECTED")
+        back, resume = self.rejoin("Alice")
+        self.assertEqual(resume["phase"], "PLACING_SHIPS")
+        self.assertEqual(resume["my_ships"], LAYOUT)
+        self.assertFalse(resume["opponent_ready"])
+        p2.expect("STATE_RESUME")
+        p2.place()
+        p2.expect("PLACEMENT_OK")
+        start = back.expect("BATTLE_START")
+        self.assertEqual(start, p2.expect("BATTLE_START"))
+
+    def test_opponent_can_fire_while_player_is_away(self):
+        players, active = self.start_battle()
+        players[OTHER[active]].abort()
+        shooter = players[active]
+        shooter.expect("PLAYER_DISCONNECTED")
+        shooter.fire(5, 5)
+        self.assertEqual(shooter.expect("STATE_UPDATE")["active_turn"],
+                         OTHER[active])
+        name = "Alice" if OTHER[active] == "Player_1" else "Bob"
+        back, resume = self.rejoin(name)
+        self.assertEqual(resume["active_turn"], OTHER[active])
+        self.assertEqual(resume["opponent_shots"], [[5, 5, "MISS"]])
+
+    def test_unknown_name_cannot_take_a_held_seat(self):
+        players, _ = self.start_battle()
+        players["Player_1"].abort()
+        players["Player_2"].expect("PLAYER_DISCONNECTED")
+        stranger = self.new_client()
+        stranger.connect_as("Mallory")
+        stranger.expect_error("SERVER_FULL")
+        with self.server.state_lock:
+            self.assertIn("Player_1", self.server.away)
+
+    def test_rejoin_replaces_a_half_open_connection(self):
+        """The client noticed the drop first; the old socket looks alive."""
+        players, _ = self.start_battle()
+        old = players["Player_1"]
+        back, resume = self.rejoin("Alice")
+        self.assertEqual(resume["assigned_role"], "Player_1")
+        old.expect_eof()
+        players["Player_2"].expect("STATE_RESUME")
+        players["Player_2"].expect_silence()     # no forfeit, no notice
+
+    def test_duplicate_name_rejected_in_lobby(self):
+        c1, c2 = self.new_client(), self.new_client()
+        c1.connect_as("Alice")
+        c1.expect("JOINED")
+        c1.expect("LOBBY_WAIT")
+        c2.connect_as("Alice")
+        c2.expect_error("NAME_TAKEN")
+
+    def test_grace_countdown_survives_repeat_drops(self):
+        """A second drop gets a fresh grace timer, not the stale one."""
+        players, active = self.start_battle()
+        name = "Alice" if active == "Player_1" else "Bob"
+        players[active].abort()
+        players[OTHER[active]].expect("PLAYER_DISCONNECTED")
+        back, _ = self.rejoin(name)
+        players[OTHER[active]].expect("STATE_RESUME")
+        back.abort()
+        players[OTHER[active]].expect("PLAYER_DISCONNECTED")
+        with self.server.state_lock:
+            self.assertEqual(len(self.server.away), 1)
+        again, resume = self.rejoin(name)
+        self.assertEqual(resume["assigned_role"], active)
 
 
 class CommandLineTests(unittest.TestCase):
@@ -782,3 +942,100 @@ class ClientDNSTests(ServerTestCase):
 
         self.assertEqual(rc, 1)
         self.assertIn("Lost connection to the server", buf.getvalue())
+
+class ClientReconnectTests(ServerTestCase):
+    """Sprint 5: client.py's side of STATE_RESUME."""
+
+    def test_real_client_rejoins_held_seat_and_keeps_playing(self):
+        players, active = self.start_battle()       # Alice=P1, Bob=P2 (raw)
+        alice, bob = players["Player_1"], players["Player_2"]
+        bob.fire(0, 0) if active == "Player_2" else alice.fire(0, 0)
+        for c in (alice, bob):
+            c.expect("STATE_UPDATE")
+        alice.abort()
+        bob.expect("PLAYER_DISCONNECTED")
+
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "client.py"), "-i", "localhost",
+             "-p", str(self.server.port), "-n", "Alice"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, cwd=ROOT)
+        try:
+            proc.stdin.write("5 0\nquit\n")
+            proc.stdin.close()
+            resume = bob.expect("STATE_RESUME")
+            self.assertEqual(resume["reconnected_player"], "Player_1")
+            if resume["active_turn"] == "Player_2":
+                bob.fire(5, 9)
+                bob.expect("STATE_UPDATE")
+            shot = bob.expect("STATE_UPDATE")      # Alice fires 5 0
+            self.assertEqual((shot["shooter"], shot["row"], shot["col"]),
+                             ("Player_1", 5, 0))
+            bob.fire(5, 8)
+            bob.expect("STATE_UPDATE")
+            over = bob.expect("GAME_OVER")         # Alice types quit
+            self.assertEqual(over["reason"], "FORFEIT")
+            self.assertEqual(over["winner"], "Player_2")
+            out = proc.stdout.read()
+            err = proc.stderr.read()
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdout, proc.stderr):
+                stream.close()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("STATE_RESUME: rejoined as Player_1 vs Bob", out)
+        self.assertIn("Restored: 1 shots fired" if active == "Player_1"
+                      else "Restored: 0 shots fired", out)
+        self.assertIn("YOUR TURN", out)
+
+    def make_client(self, **kwargs):
+        sock = unittest.mock.MagicMock()
+        return client.BattleshipClient(sock, "Bob", **kwargs), sock
+
+    def resume_msg(self, **overrides):
+        msg = {"msg_type": "STATE_RESUME", "assigned_role": "Player_2",
+               "reconnected_player": "Player_1", "phase": "PLAYER_TURN",
+               "opponent_name": "Alice", "opponent_connected": True,
+               "my_ships": LAYOUT, "opponent_ready": True,
+               "my_shots": [[0, 0, "HIT"], [9, 9, "MISS"]],
+               "opponent_shots": [[4, 1, "HIT"]],
+               "active_turn": "Player_2",
+               "hits": {"Player_1": 1, "Player_2": 1},
+               "ships_remaining": {"Player_1": 5, "Player_2": 5},
+               "wins": {"Player_1": 0, "Player_2": 0}, "message": "x"}
+        msg.update(overrides)
+        return msg
+
+    def test_resume_rebuilds_grids(self):
+        bob, _ = self.make_client()
+        with redirect_stdout(io.StringIO()), \
+                patch("builtins.input", return_value="3 3"):
+            bob.on_state_resume(self.resume_msg())
+        self.assertEqual(bob.track_grid[0][0], client.HIT)
+        self.assertEqual(bob.track_grid[9][9], client.MISS)
+        self.assertEqual(bob.own_grid[4][1], client.HIT)
+        self.assertEqual(bob.own_grid[0][4], client.SHIP)
+        self.assertEqual(bob.fired, {(0, 0), (9, 9)})
+        self.assertEqual(bob.awaiting, "move")   # it was our turn: we fired
+
+    def test_resume_does_not_reprompt_while_a_move_is_in_flight(self):
+        bob, sock = self.make_client()
+        bob.role, bob.awaiting = "Player_2", "move"
+        with redirect_stdout(io.StringIO()), \
+                patch("builtins.input") as prompt:
+            bob.on_state_resume(self.resume_msg())
+        prompt.assert_not_called()
+        sock.sendall.assert_not_called()
+
+    def test_resume_during_placement_resubmits_missing_fleet(self):
+        bob, sock = self.make_client(autoplay=True)
+        with redirect_stdout(io.StringIO()):
+            bob.on_state_resume(self.resume_msg(
+                phase="PLACING_SHIPS", my_ships=None, active_turn=None,
+                reconnected_player="Player_2"))
+        sent = sock.sendall.call_args[0][0]
+        self.assertIn(b'"PLACE_SHIPS"', sent)

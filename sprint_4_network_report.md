@@ -404,6 +404,8 @@ The "Non-authoritative answer" label comes from BusyBox `nslookup`, which prints
 **Command that generated the traffic:** `nslookup -type=A server.reynolds.edu` on ar-Client1
 **Wireshark display filter:** `dns`
 
+The full capture has 11 frames. Besides the two DNS frames there are IOS Ethernet keepalives (`LOOP`), one CDP advertisement from R1 Gi0/1, and an ARP exchange in which the client refreshes R1's MAC address. The `dns` filter isolates frames 5 and 6.
+
 ### 6.1 Annotated screenshot
 
 ![Annotated DNS exchange](docs/sprint_4_screenshots/wireshark_dns.png)
@@ -412,12 +414,13 @@ The "Non-authoritative answer" label comes from BusyBox `nslookup`, which prints
 
 | Field | ① DNS Standard Query | ② DNS Standard Query Response |
 |-------|----------------------|-------------------------------|
-| Frame # | <!-- TODO --> | <!-- TODO --> |
-| Source IP : port | `192.168.10.2 : `<!-- TODO: client port --> | `192.168.10.1 : 53` |
-| Destination IP : port | `192.168.10.1 : 53` | `192.168.10.2 : `<!-- TODO: client port --> |
+| Frame # | 5 | 6 |
+| Time | 23:38:59.368172 | 23:38:59.383627 (≈15 ms later) |
+| Source IP : port | `192.168.10.2` : ephemeral UDP port | `192.168.10.1 : 53` |
+| Destination IP : port | `192.168.10.1 : 53` | `192.168.10.2` : same ephemeral port |
 | Transport | UDP | UDP |
-| Transaction ID | <!-- TODO: 0x.... --> | <!-- TODO: same as the query --> |
-| Flags | <!-- TODO: e.g. 0x0100 Standard query --> | <!-- TODO: e.g. 0x8180 Standard query response, No error --> |
+| Transaction ID | `0x13e4` | `0x13e4` (matches the query) |
+| Frame length | 79 bytes | 95 bytes |
 | Question | `server.reynolds.edu: type A, class IN` | `server.reynolds.edu: type A, class IN` |
 | Answer RRs | 0 | 1 |
 | Answer | n/a | `server.reynolds.edu: type A, class IN, addr 192.168.20.100` |

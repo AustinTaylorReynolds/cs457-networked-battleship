@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Networked Battleship client (CS 457, Sprint 3).
+"""Networked Battleship client (CS 457, Sprint 5).
 
-Speaks the protocol in ``docs/protocol_blueprint.md``: TCP, UTF-8 JSON,
+Speaks the protocol in ``sprint_1_protocol.md``: TCP, UTF-8 JSON,
 4-byte big-endian length-prefixed frames (``!I``). The client is "dumb" on
 purpose: it redraws only from messages the server sends, so both players'
-screens always agree (docs/concurrency_design.md section 4.2).
+screens always agree (sprint_2_concurrency.md section 4.2).
+
+Leaving:
+* ``quit`` at any prompt sends DISCONNECT, which forfeits the round.
+* Ctrl+C (or a crash / closed terminal / network drop) is an abrupt drop: the
+  server holds the seat for its grace period (60 s by default). Re-run the
+  client with the same ``-n NAME`` to get STATE_RESUME and carry on.
 
 Usage:
     python3 client.py -h
     python3 client.py -i server.reynolds.edu -p 8080
     python3 client.py -i localhost -p 8080 -n Austin
+    python3 client.py -i server.reynolds.edu -p 8080 -n Bot1 --autoplay
 """
 
 import argparse
 import json
 import random
+import shlex
 import socket
 import struct
 import sys
@@ -85,6 +93,35 @@ def send_message(sock, msg):
     """Write one length-prefixed JSON frame."""
     data = json.dumps(msg).encode("utf-8")
     sock.sendall(HEADER.pack(len(data)) + data)
+
+
+def enable_keepalive(sock, idle=10, interval=5, count=6):
+    """TCP keepalive so a silently dead server is noticed (same as server)."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    for opt, value in (("TCP_KEEPIDLE", idle), ("TCP_KEEPINTVL", interval),
+                       ("TCP_KEEPCNT", count)):
+        if hasattr(socket, opt):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt),
+                                value)
+            except OSError:
+                pass
+
+
+def abort_connection(sock):
+    """Make the coming close() send TCP RST instead of FIN.
+
+    Used for Ctrl+C so the server sees exactly what a crash or a dropped link
+    looks like (``ConnectionResetError``), not a polite goodbye.
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                        struct.pack("ii", 1, 0))
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -170,9 +207,11 @@ def ask(prompt):
 class BattleshipClient:
     """Drives one player's session: one handler per server message type."""
 
-    def __init__(self, sock, name):
+    def __init__(self, sock, name, autoplay=False, delay=0.0):
         self.sock = sock
         self.name = name
+        self.autoplay = autoplay      # random fleet and shots, no prompts
+        self.delay = delay            # pause before each autoplay shot
         self.role = None
         self.opponent = "Opponent"
         self.my_ships = []
@@ -189,6 +228,8 @@ class BattleshipClient:
             "PLACEMENT_OK": self.on_placement_ok,
             "BATTLE_START": self.on_battle_start,
             "STATE_UPDATE": self.on_state_update,
+            "PLAYER_DISCONNECTED": self.on_player_disconnected,
+            "STATE_RESUME": self.on_state_resume,
             "GAME_OVER": self.on_game_over,
             "ERROR": self.on_error,
         }
@@ -267,10 +308,56 @@ class BattleshipClient:
         print(render_boards(self.own_grid, self.track_grid, self.opponent))
         self.announce_turn(msg.get("active_turn"))
 
+    def on_player_disconnected(self, msg):
+        if msg.get("player") == self.role:
+            return                    # about us; we cannot really receive it
+        print(f"\n[SERVER] {self.opponent} ({msg.get('player')}) lost their "
+              f"connection: {msg.get('status', 'TEMPORARILY_DISCONNECTED')}.")
+        print(f"[SERVER] Game state is held for {msg.get('grace_seconds')} s "
+              "while they reconnect...")
+
+    def on_state_resume(self, msg):
+        """Rebuild both grids from the server's authoritative snapshot."""
+        rejoined = msg.get("reconnected_player") == msg["assigned_role"]
+        self.role = msg["assigned_role"]
+        self.opponent = msg.get("opponent_name") or self.opponent
+        ships = msg.get("my_ships")
+        self.my_ships = ships or []
+        self.own_grid = grid_from_ships(self.my_ships)
+        for row, col, result in msg.get("opponent_shots", []):
+            self.own_grid[row][col] = HIT if result == "HIT" else MISS
+        self.track_grid = [[WATER] * BOARD_SIZE for _ in range(BOARD_SIZE)]
+        self.fired = set()
+        for row, col, result in msg.get("my_shots", []):
+            self.track_grid[row][col] = HIT if result == "HIT" else MISS
+            self.fired.add((row, col))
+
+        if rejoined:
+            print(f"\n=== STATE_RESUME: rejoined as {self.role} vs "
+                  f"{self.opponent} (phase {msg.get('phase')}) ===")
+            print(f"Restored: {len(self.fired)} shots fired, "
+                  f"{len(msg.get('opponent_shots', []))} shots received, "
+                  f"turn = {msg.get('active_turn') or 'n/a'}")
+        else:
+            print(f"\n[SERVER] {msg.get('message', 'Resuming the match.')}")
+
+        if msg.get("phase") == "PLACING_SHIPS":
+            if ships is None and self.awaiting != "placement":
+                self.submit_fleet()   # our fleet never reached the server
+            elif ships is not None and not msg.get("opponent_ready"):
+                print(f"Your fleet is placed. Waiting for {self.opponent} "
+                      "to place their ships...")
+            return
+        self.print_scores(msg)
+        print(render_boards(self.own_grid, self.track_grid, self.opponent))
+        if self.awaiting == "move":
+            return                    # our shot is already on its way
+        self.announce_turn(msg.get("active_turn"))
+
     def on_error(self, msg):
         print(f"[SERVER ERROR] {msg.get('error_code')}: {msg.get('message')}")
         retry, self.awaiting = self.awaiting, None
-        if msg.get("error_code") == "SERVER_FULL":
+        if msg.get("error_code") in ("SERVER_FULL", "NAME_TAKEN"):
             self.finished = True
         elif retry == "placement":
             self.submit_fleet()
@@ -283,6 +370,9 @@ class BattleshipClient:
         print("\n=== GAME OVER ===")
         if msg.get("reason") == "FORFEIT":
             print("Your opponent disconnected, so the round ends by forfeit.")
+        elif msg.get("reason") == "RECONNECT_TIMEOUT":
+            print("Your opponent did not reconnect in time, so the round "
+                  "ends by timeout.")
         outcome = "YOU WIN!" if winner == self.role else "You lose."
         print(outcome)
         opp_role = "Player_2" if self.role == "Player_1" else "Player_1"
@@ -323,6 +413,9 @@ class BattleshipClient:
 
     def choose_fleet(self):
         """Interactively place all five ships ('auto' = random fleet)."""
+        if self.autoplay:
+            print("[AUTOPLAY] Placing the fleet randomly.")
+            return random_fleet()
         print("Place your fleet. For each ship enter:  row col H|V")
         print("  H extends right (increasing col), V extends down "
               "(increasing row). Example: 0 0 H")
@@ -355,8 +448,8 @@ class BattleshipClient:
                 break
         return ships
 
-    def take_turn(self):
-        """Prompt for coordinates and send a MOVE."""
+    def ask_target(self):
+        """Prompt until the player enters a legal, unfired cell."""
         while True:
             raw = ask("Fire at (row col, 0-9): ")
             parts = raw.replace(",", " ").split()
@@ -364,11 +457,24 @@ class BattleshipClient:
                     or not all(int(p) < BOARD_SIZE for p in parts)):
                 print("Enter two numbers from 0 to 9, e.g.  4 7")
                 continue
-            row, col = int(parts[0]), int(parts[1])
-            if (row, col) in self.fired:
+            cell = (int(parts[0]), int(parts[1]))
+            if cell in self.fired:
                 print("You already fired there. Pick another cell.")
                 continue
-            break
+            return cell
+
+    def auto_target(self):
+        """Random unfired cell (``--autoplay``, for load and capture runs)."""
+        time.sleep(self.delay)
+        cell = random.choice([(r, c) for r in range(BOARD_SIZE)
+                              for c in range(BOARD_SIZE)
+                              if (r, c) not in self.fired])
+        print(f"[AUTOPLAY] Fire at: {cell[0]} {cell[1]}")
+        return cell
+
+    def take_turn(self):
+        """Pick coordinates (prompt, or random with --autoplay); send MOVE."""
+        row, col = self.auto_target() if self.autoplay else self.ask_target()
         self.awaiting = "move"
         self.send({"msg_type": "MOVE", "player_id": self.role,
                    "payload": {"row": row, "col": col},
@@ -407,7 +513,14 @@ def parse_args(argv=None):
     parser.add_argument("-p", "--port", type=port_number, required=True,
                         help="server port")
     parser.add_argument("-n", "--name", default=None,
-                        help="display name (prompted for if omitted)")
+                        help="display name (prompted for if omitted); reuse "
+                             "the same name to rejoin a game after a drop")
+    parser.add_argument("--autoplay", action="store_true",
+                        help="place ships and fire at random without "
+                             "prompts (traffic generator for capture runs)")
+    parser.add_argument("--delay", type=float, default=0.5,
+                        help="seconds between autoplay shots "
+                             "(default %(default)g)")
     return parser.parse_args(argv)
 
 
@@ -426,7 +539,19 @@ def connect(server_ip, port, hostname):
         sys.exit(1)
     sock.settimeout(None)             # games can sit idle between turns
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    enable_keepalive(sock)
     return sock
+
+
+def rejoin_hint(args, client):
+    """Print the exact command that resumes this player's seat."""
+    if client is None or client.role is None or client.finished:
+        return
+    cmd = ["python3", "client.py", "-i", args.hostname, "-p", str(args.port),
+           "-n", client.name]
+    print("Your seat is held by the server for its grace period "
+          "(60 s by default). Rejoin with:")
+    print("    " + " ".join(shlex.quote(part) for part in cmd))
 
 
 def main(argv=None):
@@ -438,16 +563,24 @@ def main(argv=None):
     client = None
     try:
         name = args.name or ask("Enter your display name: ") or "Player"
-        client = BattleshipClient(sock, name[:32])
+        client = BattleshipClient(sock, name.strip()[:32],
+                                  autoplay=args.autoplay, delay=args.delay)
         client.run()
         return 0
-    except (QuitGame, KeyboardInterrupt):
+    except QuitGame:
         print("\nLeaving the game (this counts as a forfeit).")
         if client:
             client.send_quit()
         return 0
+    except KeyboardInterrupt:
+        # Abrupt drop, not a forfeit: reset the connection like a crash would.
+        print("\n[Ctrl+C] Dropping the connection abruptly (TCP RST).")
+        abort_connection(sock)
+        rejoin_hint(args, client)
+        return 130
     except (EOFError, ConnectionError, socket.timeout) as exc:
         print(f"\n[ERROR] Lost connection to the server: {exc}")
+        rejoin_hint(args, client)
         return 1
     except ValueError as exc:         # corrupt frame / bad JSON from server
         print(f"\n[ERROR] Received invalid data from the server: {exc}")
