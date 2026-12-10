@@ -544,7 +544,8 @@ Only the Python standard library is used. Nothing needs to be installed on the C
 - [x] Video: ~5 min network (topology, packet flow, R1 roles, DHCP/DNS, Wireshark) + ~5 min gameplay (concurrency, disconnect/reconnect)
 - [x] Server preserves board, scores and turn order on an abrupt disconnect: §A.3, tests §A.3.3
 - [x] Reconnecting client re-attaches and resumes without state loss: §A.3.2, tests §A.3.3
-- [ ] `sprint_5_degraded_network.pcap` + annotated screenshots of retransmissions, dup ACKs, RTT delays: §A.2
+- [x] `sprint_5_degraded_network.pcap` + annotated screenshots of retransmissions, dup ACKs, RTT delays: §A.2
 - [x] Combined report with Part A and Part B: this file
 - [x] Deliverable #6 package: `README.md`, `client.py`, `server.py`, `sprint_0_sow.md`, `sprint_1_protocol.md`, `sprint_1_fsm.md`, `sprint_2_concurrency.md`, `sprint_4_topology.yaml`
-- [ ] Pushed to the public repository and URL submitted on Canvas
+- [x] Pushed to the public repository: https://github.com/AustinTaylorReynolds/cs457-networked-battleship
+- [ ] Repository URL submitted on Canvas
